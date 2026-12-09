@@ -382,6 +382,14 @@ var _spawn_clock: float = 0.0
 var _route_lengths: Array[float] = []
 var _next_enemy_id: int = 0
 var _next_shot_id: int = 0
+var _foe_points := PackedVector2Array()
+var _foe_points_valid := false
+## The same raiders as Vector2(x, index), sorted by x, so a tower scans only the slice within its reach.
+var _foe_by_x: Array[Vector2] = []
+## The longest step any raider took since its previous_pos, which bounds a bolt's x slice.
+var _foe_step_max := 0.0
+## Each raider's previous_pos (its pos before its first step), in `enemies` order like _foe_points.
+var _foe_previous := PackedVector2Array()
 
 
 func _init() -> void:
@@ -426,6 +434,7 @@ func reset(bridge: bool = false, rng_seed: int = -1) -> void:
 	_cooldowns.fill(0.0)
 	_open_frontier(0)
 	enemies.clear()
+	_foe_points_valid = false
 	active_queen = {}
 	shots.clear()
 	pocket = -1
@@ -842,6 +851,7 @@ func _combat_step(delta: float) -> void:
 		var enemy := enemies[i]
 		if _advance(enemy, delta):
 			enemies.remove_at(i)
+			_foe_points_valid = false
 			remaining -= 1
 			_breach_gate(enemy)
 			if phase == "lost":
@@ -879,6 +889,7 @@ func _spawn(mark: String, horn_scout := false) -> void:
 	var speed := float(stats[2]) * (1.0 + 0.35*(wave-1)/(wave+9.0))
 	var leak := int(stats[3])
 	_next_enemy_id += 1
+	_foe_points_valid = false
 	enemies.append({
 		"id": _next_enemy_id, "pos": path[0], "hp": hit_points, "max_hp": hit_points,
 		"kind": kind, "display_name": stats[4], "horn_scout": horn_scout, "lane": lane, "segment": 1, "slow": 0.0, "shield": 18 if kind == "nautilus" else 12 if kind == "shield" else 0, "shield_wait": 3.0, "heal_clock": 1.8, "angle": 0.0, "speed": speed, "leak": leak,
@@ -905,7 +916,8 @@ func _advance(enemy: Dictionary, delta: float) -> bool:
 	var path := west_road if lane == 0 else east_road
 	var chilled_time := minf(delta, enemy.slow)
 	enemy.slow -= chilled_time
-	match enemy.kind:
+	var kind: String = enemy.kind
+	match kind:
 		"phasefox":
 			enemy.phase_time = fposmod(float(enemy.phase_time)+delta,3.0)
 		"hourglass":
@@ -920,7 +932,7 @@ func _advance(enemy: Dictionary, delta: float) -> bool:
 				for ally in enemies:
 					if ally.id != enemy.id and ally.lane == lane and enemy.pos.distance_squared_to(ally.pos) <= 46*46:
 						ally.shield = maxi(18,ally.shield)
-	if enemy.kind == "healer":
+	if kind == "healer":
 		enemy.heal_clock -= delta
 		if enemy.heal_clock <= 0:
 			enemy.heal_clock = 1.8
@@ -931,7 +943,7 @@ func _advance(enemy: Dictionary, delta: float) -> bool:
 					recipients.append(ally)
 			if not recipients.is_empty():
 				raiders_mended.emit(enemy, recipients)
-	if enemy.kind == "nautilus" and enemy.shield < 18:
+	if kind == "nautilus" and enemy.shield < 18:
 		enemy.shield_wait -= delta
 		if enemy.shield_wait <= 0.0:
 			enemy.shield = 18
@@ -940,14 +952,15 @@ func _advance(enemy: Dictionary, delta: float) -> bool:
 	var movement_time := delta - Arsenal.FROST_SLOW_FRACTION * chilled_time
 	movement_time += FRENZY_BONUS * (frenzy_time - Arsenal.FROST_SLOW_FRACTION * minf(chilled_time, frenzy_time))
 	var speed := float(enemy.speed)
-	if enemy.kind == "thornhide":
+	if kind == "thornhide":
 		speed *= 1.0 + 0.1*int(enemy.quills_lost)
-	if enemy.kind == "ember" and enemy.hp * 2 <= enemy.max_hp:
+	if kind == "ember" and enemy.hp * 2 <= enemy.max_hp:
 		speed *= 1.85
 	var step_distance := speed * movement_time
 	var travel := step_distance
-	enemy["distance"] = float(enemy["distance"]) + travel
-	enemy["progress"] = float(enemy["distance"]) / _route_lengths[lane]
+	var distance_travelled := float(enemy["distance"]) + travel
+	enemy["distance"] = distance_travelled
+	enemy["progress"] = distance_travelled / _route_lengths[lane]
 	var pos: Vector2 = enemy["pos"]
 	var segment := int(enemy["segment"])
 	while segment < path.size():
@@ -964,6 +977,7 @@ func _advance(enemy: Dictionary, delta: float) -> bool:
 		segment += 1
 	enemy["segment"] = segment
 	enemy["pos"] = pos
+	_foe_points_valid = false
 	var arrived := segment >= path.size()
 	if chilled_time > 0.0 and _wave_tower_rows.has(enemy.get("slow_source", -1)):
 		if arrived and travel > 0.0:
@@ -988,17 +1002,61 @@ func set_targeting(index: int, mode: int) -> bool:
 	return true
 
 
+## Raider positions in `enemies` order, so range scans skip dictionary lookups for distant raiders.
+## Every change to `enemies` or a raider's position clears `_foe_points_valid`.
+func _foe_positions() -> PackedVector2Array:
+	if not _foe_points_valid:
+		_foe_points.resize(enemies.size())
+		_foe_by_x.resize(enemies.size())
+		_foe_previous.resize(enemies.size())
+		_foe_step_max = 0.0
+		for i in enemies.size():
+			_foe_points[i] = enemies[i].pos
+			_foe_previous[i] = enemies[i].get("previous_pos", _foe_points[i])
+			_foe_by_x[i] = Vector2(_foe_points[i].x, i)
+			_foe_step_max = maxf(_foe_step_max, _foe_previous[i].distance_to(_foe_points[i]))
+		_foe_by_x.sort()
+		_foe_points_valid = true
+	return _foe_points
+
+
+## Raiders of one lane within radius of center, in `enemies` order, found from the x-sorted slice.
+## A fresh array, so callers may hit and remove them while iterating.
+func _foes_near(center: Vector2, radius: float, lane: int) -> Array[Dictionary]:
+	var points := _foe_positions()
+	var picked := PackedInt32Array()
+	for k in range(_foe_by_x.bsearch(Vector2(center.x - radius - 1.0, -1.0)), _foe_by_x.size()):
+		if _foe_by_x[k].x > center.x + radius + 1.0:
+			break
+		var i := int(_foe_by_x[k].y)
+		if enemies[i].lane == lane and center.distance_squared_to(points[i]) <= radius*radius:
+			picked.append(i)
+	picked.sort()
+	var found: Array[Dictionary] = []
+	for i in picked:
+		found.append(enemies[i])
+	return found
+
+
 func primary_target(index: int, bonus_lane: int = -1) -> Dictionary:
 	var best: Dictionary = {}
 	var best_priority := -INF
 	var best_progress := -INF
 	var origin := positions[index]
 	var reach := tower_range(index)
+	var reach_sq := reach * reach
 	var mode := targeting[index]
-	for enemy in enemies:
-		if bonus_lane >= 0 and enemy.lane != bonus_lane:
+	var points := _foe_positions()
+	var best_index := -1
+	# The extra pixel keeps float rounding at the slice edge from dropping a raider the distance test accepts.
+	for k in range(_foe_by_x.bsearch(Vector2(origin.x - reach - 1.0, -1.0)), _foe_by_x.size()):
+		if _foe_by_x[k].x > origin.x + reach + 1.0:
+			break
+		var i := int(_foe_by_x[k].y)
+		if origin.distance_squared_to(points[i]) > reach_sq:
 			continue
-		if origin.distance_squared_to(enemy.pos) > reach * reach:
+		var enemy := enemies[i]
+		if bonus_lane >= 0 and enemy.lane != bonus_lane:
 			continue
 		var progress := float(enemy.progress)
 		var priority := progress
@@ -1009,10 +1067,12 @@ func primary_target(index: int, bonus_lane: int = -1) -> Dictionary:
 		elif mode != Target.FIRST:
 			var durability := int(enemy.hp) + int(enemy.shield)
 			priority = durability if mode == Target.STRONG else -durability
-		if priority > best_priority or (priority == best_priority and progress > best_progress):
+		# Slices run in x order: on a full tie the lowest index still wins, as in a scan by index.
+		if priority > best_priority or (priority == best_priority and (progress > best_progress or (progress == best_progress and i < best_index))):
 			best = enemy
 			best_priority = priority
 			best_progress = progress
+			best_index = i
 	return best
 
 
@@ -1046,10 +1106,8 @@ func _fire(index: int, bonus_lane: int = -1, bonus_shot: bool = false) -> bool:
 			var shot := _record_shot(index,origin,target,0,bonus_shot)
 			var radius: float = Arsenal.FROST_RADII[rank-1]
 			shot.pulse_radius = radius
-			var center: Vector2 = target.pos
-			for foe: Dictionary in enemies.duplicate():
-				if foe.lane == target.lane and center.distance_squared_to(foe.pos) <= radius*radius:
-					_hit_enemy(foe,kind,power,index)
+			for foe in _foes_near(target.pos, radius, target.lane):
+				_hit_enemy(foe,kind,power,index)
 		3:
 			var targets := _fan_targets(index,target,rank)
 			_launch_shell(index,target,bonus_shot,power)
@@ -1079,13 +1137,22 @@ func _fire(index: int, bonus_lane: int = -1, bonus_shot: bool = false) -> bool:
 func _prism_target(primary: Dictionary) -> Dictionary:
 	var closest: Dictionary = {}
 	var best := 32.0*32.0
-	for foe in enemies:
+	var best_index := -1
+	var center: Vector2 = primary.pos
+	var points := _foe_positions()
+	# Slices run in x order: among the closest, the lowest index wins, as in a scan by index.
+	for k in range(_foe_by_x.bsearch(Vector2(center.x - 33.0, -1.0)), _foe_by_x.size()):
+		if _foe_by_x[k].x > center.x + 33.0:
+			break
+		var i := int(_foe_by_x[k].y)
+		var foe := enemies[i]
 		if foe.id == primary.id or foe.lane != primary.lane:
 			continue
-		var distance: float = primary.pos.distance_squared_to(foe.pos)
-		if distance < best or (distance == best and closest.is_empty()):
+		var distance: float = center.distance_squared_to(points[i])
+		if distance < best or (distance == best and (closest.is_empty() or i < best_index)):
 			closest = foe
 			best = distance
+			best_index = i
 	return closest
 
 
@@ -1097,8 +1164,9 @@ func _fan_targets(index: int, first: Dictionary, limit: int) -> Array[Dictionary
 	var center: Vector2 = first.pos
 	var radius := tower_range(index)
 	var neighbors: Array[Dictionary] = []
-	for foe in enemies:
-		if foe.id != first.id and foe.lane == first.lane and positions[index].distance_squared_to(foe.pos) <= radius*radius:
+	# The sort below fully orders them (distance, then id), so the gathering order does not matter.
+	for foe in _foes_near(positions[index], radius, first.lane):
+		if foe.id != first.id:
 			neighbors.append(foe)
 	neighbors.sort_custom(func(a: Dictionary,b: Dictionary) -> bool:
 		var da := center.distance_squared_to(a.pos)
@@ -1117,20 +1185,27 @@ func _fire_chain(index: int, first: Dictionary, power: int, bonus_shot: bool) ->
 	var origin := positions[index]
 	var victims: Array[Dictionary] = [first]
 	var start: Vector2 = first.pos
+	var points := _foe_positions()
+	var struck := {enemies.find(first): true}
 	for hop in hops:
-		var nearest: Dictionary = {}
+		var nearest := -1
 		var distance_sq := reach*reach
-		for foe in enemies:
-			if foe in victims or foe.lane != first.lane:
+		# Slices run in x order: among the nearest, the lowest index wins, as in a scan by index.
+		for k in range(_foe_by_x.bsearch(Vector2(start.x - reach - 1.0, -1.0)), _foe_by_x.size()):
+			if _foe_by_x[k].x > start.x + reach + 1.0:
+				break
+			var i := int(_foe_by_x[k].y)
+			if struck.has(i) or enemies[i].lane != first.lane:
 				continue
-			var offset: Vector2 = foe.pos-start
-			if offset.length_squared() < distance_sq:
-				nearest = foe
-				distance_sq = offset.length_squared()
-		if nearest.is_empty():
+			var length_sq := (points[i]-start).length_squared()
+			if length_sq < distance_sq or (length_sq == distance_sq and i < nearest):
+				nearest = i
+				distance_sq = length_sq
+		if nearest < 0:
 			break
-		victims.append(nearest)
-		start = nearest.pos
+		struck[nearest] = true
+		victims.append(enemies[nearest])
+		start = points[nearest]
 	start = origin
 	for i in victims.size():
 		var foe := victims[i]
@@ -1139,16 +1214,18 @@ func _fire_chain(index: int, first: Dictionary, power: int, bonus_shot: bool) ->
 		start = foe.pos
 
 
-func mortar_next_chamber(index: int) -> Dictionary:
-	var owner := tower_ids[index]
+## The next queued shell of every mounted mortar, keyed by pad index, from one pass over the queue.
+## A pad whose next shell has no target maps to an empty dictionary.
+func mortar_next_chambers() -> Dictionary:
+	var next := {}
 	for pending in _queued_shells:
-		if pending.owner == owner:
-			var target := _queued_shell_target(index,pending)
-			if target.is_empty():
-				return {}
-			return {"target":target.pos, "delay":pending.delay,
-				"barrel":(_last_mortar_barrel.get(owner,-1) + 1) % levels[index]}
-	return {}
+		var index := tower_ids.find(pending.owner)
+		if index < 0 or next.has(index):
+			continue
+		var target := _queued_shell_target(index,pending)
+		next[index] = {} if target.is_empty() else {"target":target.pos, "delay":pending.delay,
+			"barrel":(_last_mortar_barrel.get(pending.owner,-1) + 1) % levels[index]}
+	return next
 
 func _queued_shell_target(index: int, pending: Dictionary) -> Dictionary:
 	if pending.has("bonus_lane"):
@@ -1201,11 +1278,12 @@ func _advance_shots(delta: float) -> void:
 				shell.age = -delay
 	for i in range(shots.size()-1, -1, -1):
 		var shot := shots[i]
-		if shot.type == 1 and shot.has("axis"):
+		var type: int = shot.type
+		if type == 1 and shot.has("axis"):
 			if _advance_bolt(shot,delta):
 				shots.remove_at(i)
 			continue
-		if shot.type != 3:
+		if type != 3:
 			shot.life -= delta
 			if shot.life <= 0:
 				shots.remove_at(i)
@@ -1215,9 +1293,8 @@ func _advance_shots(delta: float) -> void:
 		if previous_age < Arsenal.MORTAR_FLIGHT and shot.age >= Arsenal.MORTAR_FLIGHT:
 			mortar_landed.emit()
 			# Resolve the blast against occupants of the ground position chosen at launch.
-			for enemy: Dictionary in enemies.duplicate():
-				if enemy.lane == shot.impact_lane and shot.to.distance_squared_to(enemy.pos) <= Arsenal.MORTAR_RADIUS * Arsenal.MORTAR_RADIUS:
-					_hit_enemy(enemy, 3, shot.damage, shot.pad, shot.firing_record)
+			for enemy in _foes_near(shot.to, Arsenal.MORTAR_RADIUS, shot.impact_lane):
+				_hit_enemy(enemy, 3, shot.damage, shot.pad, shot.firing_record)
 		if shot.age >= Arsenal.MORTAR_FLIGHT + Arsenal.MORTAR_IMPACT:
 			shots.remove_at(i)
 
@@ -1287,6 +1364,7 @@ func _hit_enemy(victim: Dictionary, type: int, damage: int, source_index: int = 
 	if not row.is_empty():
 		row.kills += 1
 	enemies.erase(victim)
+	_foe_points_valid = false
 	remaining -= 1
 	if victim.kind == "carrier":
 		_release_brood(victim)
@@ -1382,14 +1460,26 @@ func _advance_bolt(bolt: Dictionary, delta: float) -> bool:
 	var sweep: Vector2 = bolt.axis * travel
 	var duration_fraction := travel / (BOLT_SPEED*delta)
 	var contacts: Array[Dictionary] = []
-	for foe in enemies:
+	var points := _foe_positions()
+	var reach := travel + BOLT_HIT_RADIUS
+	# Only raiders within reach plus the longest raider step on x can pass the lead test below.
+	var span := reach + _foe_step_max + 1.0
+	for k in range(_foe_by_x.bsearch(Vector2(start.x - span, -1.0)), _foe_by_x.size()):
+		if _foe_by_x[k].x > start.x + span:
+			break
+		var i := int(_foe_by_x[k].y)
+		var previous := _foe_previous[i]
+		# A raider farther than the arrow's travel plus its own step cannot meet it during this step.
+		var lead := start.distance_to(points[i]) - reach
+		if lead > 0.0 and lead * lead > previous.distance_squared_to(points[i]):
+			continue
+		var foe := enemies[i]
 		if bolt.hit_ids.has(foe.id):
 			continue
 		# Sweep the arrow relative to the moving body; two objects crossing
 		# between updates still collide even if both endpoints were clear.
-		var previous: Vector2 = foe.get("previous_pos",foe.pos)
 		var offset := start - previous
-		var relative: Vector2 = sweep - (Vector2(foe.pos)-previous)*duration_fraction
+		var relative: Vector2 = sweep - (points[i]-previous)*duration_fraction
 		var c := offset.length_squared() - BOLT_HIT_RADIUS*BOLT_HIT_RADIUS
 		var time := 0.0
 		if c > 0:

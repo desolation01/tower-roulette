@@ -691,7 +691,16 @@ func _refresh() -> void:
 	if is_instance_valid(mobile_hud):
 		mobile_hud.refresh()
 
-func _physics_process(delta: float) -> void:
+## Unsimulated time. The battle steps from _process at most 60 times a second: a phone held at 30 fps
+## then runs one tick and one HUD refresh per frame, where 60 Hz physics ran two. Capped like physics catch-up.
+var _sim_debt := 0.0
+
+func _process(frame_delta: float) -> void:
+	_sim_debt = minf(_sim_debt + frame_delta, 8.0 / 60.0)
+	if _sim_debt < 1.0 / 60.0 - 0.0001:
+		return
+	var delta := _sim_debt
+	_sim_debt = 0.0
 	if _lifecycle_hold:
 		return
 	if _resume_pending:

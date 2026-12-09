@@ -375,10 +375,13 @@ func _update_wheel() -> void:
 
 
 func _observe_shots() -> void:
-	for shot in model.shots:
+	# Shots are appended in id order, so the unseen ones are the tail after the last seen id.
+	var first_new := model.shots.size()
+	while first_new > 0 and int(model.shots[first_new - 1].id) > _last_visual_id:
+		first_new -= 1
+	for n in range(first_new, model.shots.size()):
+		var shot := model.shots[n]
 		var id := int(shot.id)
-		if id <= _last_visual_id:
-			continue
 		_last_visual_id = id
 		var kind := int(shot.type)
 		var primary := bool(shot.primary)
@@ -823,10 +826,17 @@ func _on_mouse_exited() -> void:
 	queue_redraw()
 
 
+var _xform := Transform2D.IDENTITY
+
 func _draw() -> void:
 	if size.x <= 0 or size.y <= 0:
 		return
-	draw_set_transform_matrix(_world_xform())
+	_xform = _world_xform()
+	# With the whole map on screen every unit and shot passes the view culls below, so they are skipped.
+	_whole_map = Rect2(view_origin,_visible_size()).encloses(Rect2(Vector2.ZERO, MAP_SIZE))
+	draw_set_transform_matrix(_xform)
+	TurretFX.world = _xform
+	_sprite_atlas()
 	var frame := floori(_clock*5.5)%12
 	draw_texture_rect_region(Terrain,Rect2(Vector2.ZERO,MAP_SIZE),Rect2(Vector2(frame%3,floori(frame/3.0))*MAP_SIZE,MAP_SIZE))
 	if model == null:
@@ -866,20 +876,46 @@ func _draw() -> void:
 		_draw_queen_entry()
 	if _clock < _fallen_crown_until:
 		_draw_fallen_crown()
+	# Muzzle flashes, then shot bodies, then impacts: each layer's atlas cels batch together.
+	# Live shells and bolts come last so they stay visible over earlier blasts. A shell's own blast starts after it lands.
+	# Each on-screen shot joins only the layers it draws in, as event and age pairs, so no pass revisits idle shots.
+	# Layer 3 holds live shells (painted as bodies) and bolts. 72 px covers the widest blast and shell arc.
+	var shot_view := Rect2(view_origin,_visible_size()).grow(72.0)
+	var layered: Array[Array] = [[], [], [], []]
 	for shot in model.shots:
-		if shot.type == 3:
-			TurretFX.paint(self, shot, shot.age)
-		elif shot.has("axis"):
-			_draw_bolt(shot)
-	for impact in _bolt_impacts:
-		var t := (_clock-float(impact.at))/0.18
-		var point: Vector2 = impact.point
-		var axis: Vector2 = impact.axis
-		for side in [-1,1]:
-			var ray := axis.rotated(side*0.8)
-			draw_line(point+ray*(2+6*t),point+ray*(5+9*t),Color("#ffca75",1-t),2)
+		if (shot.type == 3 or shot.has("axis")) and (_whole_map or shot_view.intersects(Rect2(shot.from,Vector2.ZERO).expand(shot.to))):
+			var age: float = shot.age
+			var live := TurretFX.live_layers(shot, age) if shot.type == 3 else 2
+			if live & 1:
+				layered[0].append_array([shot, age])
+			if live & 4:
+				layered[2].append_array([shot, age])
+			if live & 2:
+				layered[3].append_array([shot, age])
 	for salvo in _salvos:
-		TurretFX.paint(self,salvo,_clock-float(salvo.at))
+		if _whole_map or shot_view.intersects(Rect2(salvo.from,Vector2.ZERO).expand(salvo.to)):
+			var age := _clock-float(salvo.at)
+			var live := TurretFX.live_layers(salvo, age)
+			for layer in 3:
+				if live & (1 << layer):
+					layered[layer].append_array([salvo, age])
+	for layer in 4:
+		var events: Array = layered[layer]
+		for i in range(0, events.size(), 2):
+			if layer < 3:
+				TurretFX.paint(self, events[i], events[i+1], layer)
+			elif events[i].type == 3:
+				TurretFX.paint(self, events[i], events[i+1], 1)
+			else:
+				_draw_bolt(events[i])
+		if layer == 3:
+			for impact in _bolt_impacts:
+				var t := (_clock-float(impact.at))/0.18
+				var point: Vector2 = impact.point
+				var axis: Vector2 = impact.axis
+				for side in [-1,1]:
+					var ray := axis.rotated(side*0.8)
+					draw_line(point+ray*(2+6*t),point+ray*(5+9*t),Color("#ffca75",1-t),2)
 	var payout_age := _clock - _payout_at
 	if payout_age >= 0 and payout_age < 1.1 and not model.spin_active:
 		_draw_winning_pocket(payout_age)
@@ -1146,8 +1182,7 @@ func _draw_mend_pulses() -> void:
 			var points := PackedVector2Array([origin.round()])
 			for step in range(1,5):
 				points.append(origin.bezier_interpolate(crest,crest,target,step/4.0).round())
-			draw_polyline(points,Color("#6e346f",fade*.85),3)
-			draw_polyline(points,Color("#e49bce",fade),1)
+			TurretFX.polyline(self,points,[Color("#6e346f",fade*.85),Color("#e49bce",fade)],[3.0,1.0])
 			var bead := origin.bezier_interpolate(crest,crest,target,minf(1,t*1.8))
 			draw_rect(Rect2(bead.round(),Vector2(2,2)),Color("#fff0df",fade))
 	# A cluster can receive several pulses at once. Keep one legible cross per ally.
@@ -1459,51 +1494,125 @@ func _draw_preview(kind: int) -> void:
 		_animated(TOWER_SHEETS[kind],cursor,0,0,0,31,Color(tint,0.8))
 
 func _draw_units() -> void:
-	var ordered: Array[Dictionary] = []
+	# Footings are ground decals: one instanced draw puts every one under the raiders and turrets.
+	_update_footings()
+	_next_chambers = model.mortar_next_chambers()
+	_boost_live = model.phase == "combat" and not model.boosted_lanes.is_empty()
+	_frenzy_live = model.frenzy_left > 0 and model.phase == "combat"
+	if _footings.visible_instance_count > 0:
+		draw_multimesh(_footings, null)
+	# Native Vector2 sorting keeps large armies cheap: x is depth, y tells towers (negative) from raiders.
+	var order: Array[Vector2] = []
+	var view := Rect2(view_origin,_visible_size()).grow(48.0)
 	for i in model.positions.size():
-		if model.levels[i] > 0:
-			ordered.append({"y": model.positions[i].y, "pad": i})
-	for enemy in model.enemies:
-		var position_on_road: Vector2 = enemy["pos"]
-		ordered.append({"y": position_on_road.y, "enemy": enemy})
-	ordered.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["y"]) < float(b["y"]))
-	for unit in ordered:
-		if unit.has("pad"):
-			_draw_ballista(int(unit["pad"]))
+		if model.levels[i] > 0 and (_whole_map or view.has_point(model.positions[i])):
+			order.append(Vector2(model.positions[i].y, -1 - i))
+	var enemies := model.enemies
+	var near := Rect2(view_origin,_visible_size()).grow(40.0)
+	for i in enemies.size():
+		var pos: Vector2 = enemies[i].pos
+		if _whole_map or near.has_point(pos):
+			order.append(Vector2(pos.y, i))
+	order.sort()
+	for unit in order:
+		if unit.y < 0:
+			_draw_ballista(-1 - int(unit.y))
 		else:
-			_draw_enemy(unit["enemy"])
+			_draw_enemy(enemies[int(unit.y)])
+	# Rank badges go on top of every unit as one atlas mesh, rebuilt only when a pad, rank or the map turn changes.
+	# Badges of turrets outside the view fall off screen, so the mesh needs no view cull.
+	if _badge_spots != model.positions or _badge_ranks != model.levels or _badge_turned != rotated:
+		_badge_spots = model.positions.duplicate()
+		_badge_ranks = model.levels.duplicate()
+		_badge_turned = rotated
+		_badges = _badge_mesh()
+	if _badges != null:
+		draw_mesh(_badges, _atlas)
 
+
+var _footings: MultiMesh
+var _badges: ArrayMesh
+var _badge_spots: Array[Vector2] = []
+var _badge_ranks: Array[int] = []
+var _badge_turned := false
+var _whole_map := false
+var _next_chambers := {}
+## False when no lane has bonus fire, so turrets skip the per-pad check.
+var _boost_live := false
+var _frenzy_live := false
+var _footing_spots: Array[Vector2] = []
+
+## One textured quad per built turret: its rank badge from the atlas, the cel draw_texture_rect_region would use.
+func _badge_mesh() -> ArrayMesh:
+	var points := PackedVector2Array()
+	var uvs := PackedVector2Array()
+	var atlas_size := Vector2(_atlas.get_size())
+	for index in _badge_spots.size():
+		var rank := _badge_ranks[index]
+		if rank <= 0:
+			continue
+		var at := _badge_spots[index] + Vector2(7, 9)
+		var cel := ATLAS_BADGES + Vector2(9.0 * (rank - 1), 9.0 * int(_badge_turned))
+		for corner in [Vector2(0, 0), Vector2(9, 0), Vector2(9, 9), Vector2(0, 0), Vector2(9, 9), Vector2(0, 9)]:
+			points.append(at + corner)
+			# draw_texture_rect_region clamps sampling inside its cel; a 0.01 texel inset does the same on the rotated map.
+			uvs.append((cel + Vector2(0.01, 0.01) + corner * (8.98 / 9.0)) / atlas_size)
+	if points.is_empty():
+		return null
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = points
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var colors := PackedColorArray()
+	colors.resize(points.size())
+	colors.fill(Color.WHITE)
+	arrays[Mesh.ARRAY_COLOR] = colors
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+func _update_footings() -> void:
+	if _footings == null:
+		var recorder := TurretFX.MeshRecorder.new()
+		# The masonry footing gives towers a readable silhouette in the woods.
+		recorder.draw_circle(Vector2(1,2), 12, Color("#344237"))
+		recorder.draw_circle(Vector2.ZERO, 12, Color("#77735c"))
+		recorder.draw_arc(Vector2.ZERO, 12, PI, PI*1.75, 10, Color("#beae80"), 1)
+		_footings = MultiMesh.new()
+		_footings.transform_format = MultiMesh.TRANSFORM_2D
+		_footings.mesh = recorder.bake()
+	if _footing_spots == model.positions:
+		return
+	_footing_spots = model.positions.duplicate()
+	if _footings.instance_count < _footing_spots.size():
+		_footings.instance_count = maxi(32, _footing_spots.size() * 2)
+	for i in _footing_spots.size():
+		_footings.set_instance_transform_2d(i, Transform2D(0.0, _footing_spots[i]))
+	_footings.visible_instance_count = _footing_spots.size()
 
 func _draw_ballista(index: int) -> void:
 	var pad := model.positions[index]
-	# The masonry footing gives towers a readable silhouette in the woods.
-	draw_circle(pad + Vector2(1,2), 12, Color("#344237"))
-	draw_circle(pad, 12, Color("#77735c"))
-	draw_arc(pad, 12, PI, PI*1.75, 10, Color("#beae80"), 1)
 	var angle := _facing[index]
 	var shot_age := _clock - _last_fire_time[index]
-	var recoil := maxf(0.0, 1.0-shot_age/0.16)*4.0 if model.towers[index]==1 else float(shot_age<0.1)
+	var kind := model.towers[index]
+	var recoil := maxf(0.0, 1.0-shot_age/0.16)*4.0 if kind==1 else float(shot_age<0.1)
 	var point := pad - Vector2.from_angle(angle)*recoil
 	var firing := shot_age >= 0 and shot_age < 0.42
 	var frame := mini(7,int(shot_age*8/0.42)) if firing else int(_clock*5+index*3)%8
 	var rank := model.levels[index]
 	var extent := 31 + 4*(rank-1)
 	var row := (rank-1)*2 + int(firing)
-	if model.towers[index] == 3:
+	if kind == 3:
 		point = pad
 		_draw_mortar(pad,rank,_mortar_mount_angle(index,shot_age),_last_mortar_barrel[index],shot_age,Color.WHITE)
 	else:
-		_animated(TOWER_SHEETS[model.towers[index]],point,angle,frame,row,extent)
+		_animated(TOWER_SHEETS[kind],point,angle,frame,row,extent)
 	if index==selected_pad or index==_hovered_pad:
-		draw_arc(point,extent*0.48,0,TAU,32,IVORY,1)
-	if model.boosted_for_pad(index):
+		TurretFX.ring(self,point,extent*0.48,32,IVORY,1)
+	if _boost_live and model.boosted_for_pad(index):
 		var pair := pad + Vector2(-8, -extent*0.40)
 		TurretFX.draw_chip(self,pair+Vector2(-3,2))
 		TurretFX.draw_chip(self,pair+Vector2(2,-1))
-	var badge := pad + Vector2(7,9)
-	draw_rect(Rect2(badge,Vector2(9,9)),INK)
-	draw_rect(Rect2(badge+Vector2.ONE,Vector2(7,1)),GOLD if rank>=3 else Color("#9ca998"))
-	_glyph(str(rank),badge+Vector2(3,3),IVORY)
 
 	var upgrade_age := _clock - _rank_effect_at[index]
 	if rank == 1:
@@ -1520,8 +1629,8 @@ func _mortar_mount_angle(index: int, shot_age: float) -> float:
 	var pitch := TAU / rank
 	var turn := pitch if rank > 1 else 0.0
 	var elapsed := shot_age
-	var next := model.mortar_next_chamber(index)
-	if not next.is_empty():
+	var next = _next_chambers.get(index)
+	if next != null and not next.is_empty():
 		var heading := model.positions[index].angle_to_point(next.target)
 		var finish: float = heading + int(next.barrel)*pitch
 		turn = fposmod(finish-start,TAU) if rank > 1 else angle_difference(start,finish)
@@ -1532,9 +1641,9 @@ func _mortar_mount_angle(index: int, shot_age: float) -> float:
 func _draw_mortar(pad: Vector2, rank: int, angle: float, barrel: int, age: float, tint: Color) -> void:
 	# The foundation never turns or recoils. The revolving mount carries the individual tubes.
 	_animated(TOWER_SHEETS[3],pad,0.0,int(_clock*5)%8,(rank-1)*2,31+4*(rank-1),tint)
-	draw_set_transform_matrix(_world_xform()*Transform2D(angle,pad))
+	draw_set_transform_matrix(_xform*Transform2D(angle,pad))
 	TurretFX.draw_mortar_drum(self,rank,barrel,age,_clock,tint)
-	draw_set_transform_matrix(_world_xform())
+	draw_set_transform_matrix(_xform)
 
 func _draw_build_dust(pad: Vector2, t: float) -> void:
 	for i in 7:
@@ -1573,43 +1682,102 @@ func _draw_upgrade(pad: Vector2, rank: int, t: float) -> void:
 
 
 func _animated(sheet:Texture2D, point:Vector2, angle:float, frame:int, row:int, extent:int, tint:=Color.WHITE) -> void:
-	draw_set_transform_matrix(_world_xform()*Transform2D(angle,point))
-	draw_texture_rect_region(sheet,Rect2(-extent*.5,-extent*.5,extent,extent),Rect2(frame*48,row*48,48,48),tint)
-	draw_set_transform_matrix(_world_xform())
+	draw_set_transform_matrix(_xform*Transform2D(angle,point))
+	draw_texture_rect_region(_atlas,Rect2(-extent*.5,-extent*.5,extent,extent),Rect2(_atlas_origin[sheet]+Vector2(frame*48,row*48),Vector2(48,48)),tint)
+	draw_set_transform_matrix(_xform)
 
+
+## Every turret and raider sheet, the rank badges, a shield ring and a white texel share one texture,
+## so y-sorted sprites, health bars and rings batch instead of switching textures for every unit.
+static var _atlas: ImageTexture
+static var _atlas_origin: Dictionary[Texture2D, Vector2] = {}
+const ATLAS_BADGES := Vector2(772, 0)
+const ATLAS_WHITE := TurretFX.WHITE
+## A 1 px shield ring of radius 11, drawn at four times map resolution so it stays round when zoomed.
+const ATLAS_RING := Rect2(772, 28, 96, 96)
+const ATLAS_SLOW := Rect2(772, 200, 96, 36)
+
+static func _sprite_atlas() -> ImageTexture:
+	if _atlas != null:
+		return _atlas
+	var image := Image.create_empty(1024, 2048, false, Image.FORMAT_RGBA8)
+	var sheets: Array[Texture2D] = []
+	sheets.assign(TOWER_SHEETS + UNITS.values())
+	for i in sheets.size():
+		# Turret sheets are 384 × 480 and raider sheets 384 × 48. A 2 px gap keeps frames from sampling a neighbour.
+		var at := Vector2i(386 * (i % 2), 482 * (i / 2)) if i < 6 else Vector2i(386 * ((i - 6) % 2), 1446 + 50 * ((i - 6) / 2))
+		var sheet := sheets[i].get_image()
+		sheet.convert(Image.FORMAT_RGBA8)
+		image.blit_rect(sheet, Rect2i(Vector2i.ZERO, sheet.get_size()), at)
+		_atlas_origin[sheets[i]] = Vector2(at)
+	# Rank badges: columns are ranks 1–5, row 1 turns the numerals for the rotated portrait map.
+	for turned in 2:
+		for rank in range(1, 6):
+			var corner := Vector2i(ATLAS_BADGES) + Vector2i(9 * (rank - 1), 9 * turned)
+			image.fill_rect(Rect2i(corner, Vector2i(9, 9)), INK)
+			image.fill_rect(Rect2i(corner + Vector2i.ONE, Vector2i(7, 1)), GOLD if rank >= 3 else Color("#9ca998"))
+			var rows: Array = GLYPHS[str(rank)]
+			for y in rows.size():
+				for x in 3:
+					if (int(rows[y]) & (1 << (2 - x))) != 0:
+						image.set_pixelv(corner + Vector2i(3, 3) + (Vector2i(y, 2 - x) if turned else Vector2i(x, y)), IVORY)
+	image.fill_rect(Rect2i(Vector2i(ATLAS_WHITE.position) - Vector2i.ONE, Vector2i(4, 4)), Color.WHITE)
+	var ring := Rect2i(ATLAS_RING)
+	var center := Vector2(ring.size) * 0.5
+	for y in ring.size.y:
+		for x in ring.size.x:
+			var reach := (Vector2(x, y) + Vector2(0.5, 0.5)).distance_to(center)
+			if reach >= 42.0 and reach <= 46.0:
+				image.set_pixelv(ring.position + Vector2i(x, y), Color.WHITE)
+	TurretFX.bake_sprites(image)
+	# The slow badge minus its live progress fill, with the snowflake from _draw_snowflake at (5, 4).
+	TurretFX.rasterize(image, Rect2i(ATLAS_SLOW), Vector2.ZERO, [
+		["rect", Rect2(0, 0, 24, 9), Color("#213940e6")],
+		["line", Vector2(5, 1), Vector2(5, 7), Color("#c0ffff")],
+		["line", Vector2(2, 2), Vector2(8, 6), Color("#c0ffff")],
+		["line", Vector2(2, 6), Vector2(8, 2), Color("#c0ffff")],
+		["rect", Rect2(4, 3, 2, 2), Color("#c0ffff")],
+		["rect", Rect2(11, 3, 11, 3), Color("#426674")],
+	])
+	_atlas = ImageTexture.create_from_image(image)
+	TurretFX.atlas = _atlas
+	return _atlas
+
+
+## draw_rect through the atlas's white texel, so it batches with the sprites around it.
+func _fill(rect: Rect2, color: Color) -> void:
+	draw_texture_rect_region(_atlas, rect, ATLAS_WHITE, color)
+
+## Draws a raider inside the view. _draw_units culls the rest.
 func _draw_enemy(enemy: Dictionary) -> void:
-	var sprite: Texture2D = UNITS[enemy.kind]
+	var kind: String = enemy.kind
 	var pos: Vector2 = enemy.pos
-	var extent:int = UNIT_WIDTH[enemy.kind]
-	if not Rect2(view_origin,_visible_size()).grow(40.0).has_point(pos):
-		return
-	if model.frenzy_left > 0 and model.phase == "combat" and enemy.distance > 0:
+	var extent:int = UNIT_WIDTH[kind]
+	if _frenzy_live and enemy.distance > 0:
 		_draw_frenzy_trail(pos,enemy.angle,enemy.distance,enemy.id,extent)
 	var tint := Color.WHITE
-	if enemy.kind == "phasefox" and enemy.phase_time >= 1.9:
+	if kind == "phasefox" and enemy.phase_time >= 1.9:
 		tint = Color(0.78,0.78,1.0,0.50)
-	_animated(sprite,pos,float(enemy.angle),int(enemy.distance*.36+enemy.id)%8,0,extent,tint)
-	if enemy.kind == "bastion":
+	_animated(UNITS[kind],pos,float(enemy.angle),int(enemy.distance*.36+enemy.id)%8,0,extent,tint)
+	if kind == "bastion":
 		for plate in int(enemy.plates):
 			draw_arc(pos,extent*0.45,enemy.angle-1.25+plate*0.9,enemy.angle-0.64+plate*0.9,4,GOLD,1.5)
-	elif enemy.kind == "cinderheart" and enemy.ember_seed:
-		draw_circle(pos+Vector2.UP*(extent*0.38),2.0,Color("#ffd574"))
+	elif kind == "cinderheart" and enemy.ember_seed:
+		TurretFX.disc(self,pos+Vector2.UP*(extent*0.38),2.0,Color("#ffd574"))
 	if enemy.get("horn_scout",false):
 		_draw_horn_pennant(pos,extent)
 	if enemy.shield > 0:
-		draw_arc(pos,11,0,TAU,20,Color("#7dd9db"),1)
+		draw_texture_rect_region(_atlas,Rect2(pos-Vector2(12,12),Vector2(24,24)),ATLAS_RING,Color("#7dd9db"))
 	if enemy.slow > 0:
 		var progress := clampf(enemy.slow/Siege.Arsenal.FROST_DURATION,0.0,1.0)
 		var base := (pos+Vector2(-12,maxf(13,extent*.5+3))).round()
-		draw_rect(Rect2(base,Vector2(24,9)),Color("#213940e6"))
-		_draw_snowflake(base+Vector2(5,4),Color("#c0ffff"))
-		draw_rect(Rect2(base+Vector2(11,3),Vector2(11,3)),Color("#426674"))
-		draw_rect(Rect2(base+Vector2(11,3),Vector2(ceili(progress*11),3)),Color("#8be6ed"))
-	if enemy.hp < enemy.max_hp or enemy.kind == "boss":
+		draw_texture_rect_region(_atlas,Rect2(base,Vector2(24,9)),ATLAS_SLOW)
+		_fill(Rect2(base+Vector2(11,3),Vector2(ceili(progress*11),3)),Color("#8be6ed"))
+	if enemy.hp < enemy.max_hp or kind == "boss":
 		var width := extent
 		var bar := Rect2(pos-Vector2(width*.5,width*.5+4),Vector2(width,3))
-		draw_rect(bar,INK)
-		draw_rect(Rect2(bar.position+Vector2.ONE,Vector2(maxi(1,ceili((width-2)*float(enemy.hp)/enemy.max_hp)),1)),Color("#ec9279"))
+		_fill(bar,INK)
+		_fill(Rect2(bar.position+Vector2.ONE,Vector2(maxi(1,ceili((width-2)*float(enemy.hp)/enemy.max_hp)),1)),Color("#ec9279"))
 	if _frost_resists.has(enemy.id):
 		var age := _clock-float(_frost_resists[enemy.id])
 		if age < FROST_RESIST_LIFE:
@@ -1698,9 +1866,8 @@ func _draw_bolt(bolt: Dictionary) -> void:
 	draw_line(tail,tip,Color("#35292b"),4)
 	draw_line(tail,tip,Color("#ddb47b"),2)
 	for sign_y in [-1,1]:
-		var feather := PackedVector2Array([head-axis*11, head-axis*17+side*4*sign_y, tail])
-		draw_colored_polygon(feather,Color("#d38b58"))
-	draw_colored_polygon(PackedVector2Array([tip+axis*2,tip-axis*5+side*3.5,tip-axis*5-side*3.5]),Color("#ccd7d3"))
+		TurretFX.tri(self,head-axis*11,head-axis*17+side*4*sign_y,tail,Color("#d38b58"))
+	TurretFX.tri(self,tip+axis*2,tip-axis*5+side*3.5,tip-axis*5-side*3.5,Color("#ccd7d3"))
 	draw_line(tip+axis,tip-axis*4+side*2,Color("#fff4d6"),1)
 	if bolt.bonus_shot:
 		draw_line(head-axis*9-side*2,head-axis*9+side*2,Color("#ffce63"),2)

@@ -16,6 +16,8 @@ const RAIDER := Color("#fa8a78")
 const TOWER := Color("#abf2d0")
 
 var model: Siege
+## Raider dots are instances of one disc, so a large army is a single draw call.
+var _raider_dots: MultiMesh
 var camera := Rect2()
 var gate_pulse := 0.0
 var _fold: Button
@@ -130,10 +132,22 @@ func _draw() -> void:
 		var tint := TOWER if gate_pulse > 0 else RAIDER
 		draw_arc(gate,4+8*(1-strength),0,TAU,16,Color(tint,strength),2)
 	var queen := Vector2.INF
-	for enemy in model.enemies:
+	if _raider_dots == null:
+		var dot := preload("res://game/turret_fx.gd").MeshRecorder.new()
+		dot.draw_circle(Vector2.ZERO,2,RAIDER)
+		_raider_dots = MultiMesh.new()
+		_raider_dots.transform_format = MultiMesh.TRANSFORM_2D
+		_raider_dots.mesh = dot.bake()
+	if _raider_dots.instance_count < model.enemies.size():
+		_raider_dots.instance_count = model.enemies.size() * 2
+	for i in model.enemies.size():
+		var enemy := model.enemies[i]
 		var point := _project(enemy.pos).clamp(_plot.position+Vector2.ONE,_plot.end-Vector2.ONE)
 		if enemy.kind == "boss": queen = point
-		draw_circle(point,2,RAIDER)
+		_raider_dots.set_instance_transform_2d(i, Transform2D(0.0, point))
+	_raider_dots.visible_instance_count = model.enemies.size()
+	if not model.enemies.is_empty():
+		draw_multimesh(_raider_dots, null)
 	if queen.is_finite():
 		draw_arc(queen,4,0,TAU,8,U.GOLD,2)
 	var clipped := camera.intersection(bounds)

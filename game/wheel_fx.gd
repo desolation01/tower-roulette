@@ -13,7 +13,8 @@ static func draw_pocket(canvas: CanvasItem, center: Vector2, angle: float, inner
 	var left := Vector2.from_angle(angle - PI/37)
 	var right := Vector2.from_angle(angle + PI/37)
 	var corners := PackedVector2Array([center+left*outer, center+right*outer, center+right*inner, center+left*inner])
-	canvas.draw_colored_polygon(corners,pocket_color(index))
+	# A convex quad as a primitive batches with the 4-point line quads, so the whole rim is one draw call.
+	canvas.draw_primitive(corners,[pocket_color(index)],[])
 	canvas.draw_line(corners[0],corners[3],Color("#aa9169"),1)
 
 
@@ -22,13 +23,17 @@ static func draw_numbers(canvas: CanvasItem, center: Vector2, radius: float, rim
 	var font := ThemeDB.fallback_font
 	var px := clampi(floori(radius*0.095),5,16)
 	var baseline := (font.get_ascent(px)-font.get_descent(px))*0.5
-	for i in Siege.Roulette.ORDER.size():
-		var angle := -PI/2 + TAU*i/37 + rim
-		var point := (center+Vector2.from_angle(angle)*radius*LABEL_ORBIT).round()
-		var origin := point+Vector2(-16,roundf(baseline))
-		var number := str(Siege.Roulette.ORDER[i])
-		canvas.draw_string_outline(font,origin,number,HORIZONTAL_ALIGNMENT_CENTER,32,px,2,Color("#181410"))
-		canvas.draw_string(font,origin,number,HORIZONTAL_ALIGNMENT_CENTER,32,px,Color.WHITE)
+	# Outline glyphs sit in their own font texture: all outlines, then all fills, keeps each pass one batch.
+	for pass_index in 2:
+		for i in Siege.Roulette.ORDER.size():
+			var angle := -PI/2 + TAU*i/37 + rim
+			var point := (center+Vector2.from_angle(angle)*radius*LABEL_ORBIT).round()
+			var origin := point+Vector2(-16,roundf(baseline))
+			var number := str(Siege.Roulette.ORDER[i])
+			if pass_index == 0:
+				canvas.draw_string_outline(font,origin,number,HORIZONTAL_ALIGNMENT_CENTER,32,px,2,Color("#181410"))
+			else:
+				canvas.draw_string(font,origin,number,HORIZONTAL_ALIGNMENT_CENTER,32,px,Color.WHITE)
 
 static func _lift(progress: float) -> float:
 	# Two progressively smaller hops as the ball leaves the outer rail.
