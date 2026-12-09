@@ -33,6 +33,8 @@ var _card_left := false
 const Payout: Texture2D = preload("res://art/fx/pocket_payout.png")
 const CINDER_REBIRTH := preload("res://art/fx/cinderheart_rebirth.png")
 const REBIRTH_DURATION := 0.8
+## Effect budget: past this many live salvo effects, crowded sieges paint only a share of them.
+const SALVO_BUDGET := 120
 var _rebirths: Array[Dictionary] = []
 
 const WheelFX := preload("res://game/wheel_fx.gd")
@@ -403,7 +405,8 @@ func _observe_shots() -> void:
 		var delay := 0.0
 		if not primary:
 			delay = TurretFX.FLIGHT[1] if kind == 1 else 0.035 * int(shot.get("hop",1))
-		_salvos.append({"id":id, "type":kind, "primary":primary, "at":fired_at+delay,
+		# Hops of one chain are recorded back to back, so id - hop names the chain for the effect budget.
+		_salvos.append({"id":id, "group":id-int(shot.get("hop",0)), "type":kind, "primary":primary, "at":fired_at+delay,
 			"bonus_shot":bool(shot.get("bonus_shot",false)),
 			"pulse_radius":float(shot.get("pulse_radius",0)),
 			"tracer":bool(shot.get("tracer",false)),
@@ -892,7 +895,12 @@ func _draw() -> void:
 				layered[2].append_array([shot, age])
 			if live & 2:
 				layered[3].append_array([shot, age])
+	# Over budget, a fixed share of salvos is skipped. A golden-ratio hash of the chain id keeps the choice
+	# stable for a salvo's whole life and whole chains together; quarter steps keep the share from shifting every frame.
+	var keep := 1.0 if _salvos.size() <= SALVO_BUDGET else maxf(0.25, floorf(4.0*SALVO_BUDGET/_salvos.size())/4.0)
 	for salvo in _salvos:
+		if keep < 1.0 and fmod(int(salvo.group)*0.618034, 1.0) >= keep:
+			continue
 		if _whole_map or shot_view.intersects(Rect2(salvo.from,Vector2.ZERO).expand(salvo.to)):
 			var age := _clock-float(salvo.at)
 			var live := TurretFX.live_layers(salvo, age)
