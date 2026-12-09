@@ -94,7 +94,7 @@ func set_selected_line(index: int) -> void:
 		var selected := i == selected_line
 		var button := line_buttons[i]
 		button.set_pressed_no_signal(selected)
-		U.paint_button(button,Color("#425546") if selected else U.RAISED,U.GOLD if selected else U.EDGE,U.INK)
+		U.paint_button(button,U.SURFACE if selected else U.RAISED,U.GOLD if selected else U.EDGE,U.INK)
 
 
 func _amount(column: int, caption: String, value: String, tint: Color) -> void:

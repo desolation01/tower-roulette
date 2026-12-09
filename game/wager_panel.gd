@@ -109,6 +109,7 @@ func render() -> void:
 	rack.mouse_filter = MOUSE_FILTER_IGNORE
 	U.place(rack, self, Rect2(Vector2.ZERO,TABLE_SIZE))
 	var background := U.box(rack,Rect2(Vector2.ZERO,TABLE_SIZE),U.SURFACE,U.EDGE)
+	background.add_theme_stylebox_override("panel",U.felt())
 	U.box(rack, Rect2(0, 0, 46, 3), U.GOLD)
 	wheel_view = null
 	slot_view = null
@@ -133,7 +134,7 @@ func render() -> void:
 	slots_tab = U.button(rack,Rect2(128,12,88,37),"Slots",_select_mode.bind(true),false,17)
 	blackjack_tab = U.button(rack,Rect2(221,12,117,37),"Blackjack",select_blackjack,false,16)
 	var selected := blackjack_tab if show_blackjack else slots_tab if show_slots else roulette_tab
-	U.paint_button(selected, Color("#425546"), U.GOLD,U.INK)
+	U.paint_button(selected, U.SURFACE, U.GOLD,U.GOLD)
 	if not touch_layout and not show_slots and not show_blackjack and not reviewing_roulette and model.pocket >= 0 and not model.spin_active:
 		var fill := Color("#673b34") if Roulette.color_of(model.pocket) == "red" else U.RAISED
 		if model.pocket == 0:
@@ -350,6 +351,7 @@ func _slot_machine() -> void:
 	slot_input.update_on_text_changed = true
 	slot_input.suffix = "gold"
 	U.place(slot_input,rack,Rect2(20,355,131,39))
+	_style_stake(slot_input)
 	slot_input.value_changed.connect(func(v:float): slot_amount=int(v))
 	available_label = U.text(rack,Rect2(164,355,174,39),"",16,U.GOLD)
 	slot_max = U.button(rack,Rect2(20,407,63,49),"Max",func(): slot_input.value = slot_input.max_value)
@@ -509,13 +511,39 @@ func _bet_choices(y: int, row_height: int) -> void:
 		var bounds := Rect2(20+(i%2)*163,y+floori(i/2.0)*(row_height+5),155,row_height)
 		var amount := _amount(kind)
 		var b := U.button(rack,bounds,title,_place.bind(kind,0),false,16)
-		var fill := Color("#853f37") if kind == "red" else Color("#242826") if kind == "black" else U.RAISED
-		U.paint_button(b,fill,U.GOLD if amount else U.EDGE,U.INK)
-		if amount:
-			b.text = "%s · %d" % [title,amount]
+		_bet_cell(b,kind,amount)
 		b.tooltip_text = "%s · %d gold placed · 18 of 37 pockets · Returns 2× including stake" % [title,amount]
 		b.accessibility_name = b.tooltip_text
 		chip_buttons.append(b)
+
+## A gold-lined table cell; the placed stake sits on it as a chip.
+func _bet_cell(b: Button, kind: String, amount: int) -> void:
+	var states := {"normal":0.0,"hover":0.1,"pressed":0.22,"hover_pressed":0.22,"disabled":0.0}
+	for key in states:
+		var line := U.style(Color(U.GOLD,states[key] + (0.12 if amount else 0.0)),Color("#f6dc96") if amount else U.GOLD,2)
+		if key == "disabled":
+			line.border_color = Color(U.GOLD,0.35)
+		b.add_theme_stylebox_override(key,line)
+	for key in ["font_color","font_hover_color","font_pressed_color","font_focus_color","font_hover_pressed_color"]:
+		b.add_theme_color_override(key,U.INK)
+	b.draw.connect(func():
+		var h := b.size.y
+		if kind in ["red","black"]:
+			var c := Vector2(18,h*0.5)
+			var r := minf(9.0,h*0.28)
+			var diamond := PackedVector2Array([c+Vector2(0,-r),c+Vector2(r*1.3,0),c+Vector2(0,r),c+Vector2(-r*1.3,0)])
+			b.draw_colored_polygon(diamond,U.CHIP_RED if kind == "red" else Color("#101010"))
+			b.draw_polyline(diamond + PackedVector2Array([diamond[0]]),U.CREAM if kind == "black" else U.SHADOW,1.0)
+		if amount:
+			var r := h*0.5-4
+			var c := Vector2(b.size.x-r-6,h*0.5)
+			U.draw_chip(b,c,r,U.CHIP_RED,false)
+			var font: Font = U.PIXEL
+			var px := clampi(roundi(r*0.9),9,14)
+			var text := str(amount)
+			var at := c + Vector2(-r,px*0.35)
+			b.draw_string_outline(font,at,text,HORIZONTAL_ALIGNMENT_CENTER,r*2,px,3,U.SHADOW)
+			b.draw_string(font,at,text,HORIZONTAL_ALIGNMENT_CENTER,r*2,px,U.INK))
 
 func _touch_betting() -> void:
 	var available := model.brass - Roulette.total(ticket)
@@ -538,16 +566,18 @@ func _touch_betting() -> void:
 	chip = int(stake_input.value)
 	stake_input.suffix = "gold"
 	U.place(stake_input,rack,Rect2(167,29,126,36))
+	_style_stake(stake_input)
 	stake_input.get_line_edit().alignment = HORIZONTAL_ALIGNMENT_CENTER
 	stake_input.value_changed.connect(func(v:float): chip=int(v))
 	for i in 2:
 		var step := -1 if i == 0 else 1
-		var b := U.button(rack,Rect2(124 if i == 0 else 298,29,40,36),"−" if i == 0 else "+",func(): stake_input.value += step,false,17)
+		var b := U.button(rack,Rect2(124 if i == 0 else 298,29,40,36),"−" if i == 0 else "+",func(): stake_input.value += step,true,17)
 		b.accessibility_name = "Decrease stake" if i == 0 else "Increase stake"
 		stake_steps.append(b)
 	for i in 3:
 		var amount: int = [1,5,available][i]
 		var b := U.button(rack,Rect2(124 + i*72,68,69,32),["1","5","Max"][i],func(): stake_input.value = model.brass-Roulette.total(ticket) if i == 2 else amount,false,14)
+		_stake_chip(b,i)
 		quick_buttons.append(b)
 	_caption(106,"CHOOSE A BET   ·   RETURNS 2×")
 	_bet_choices(128,35)
@@ -559,7 +589,7 @@ func _touch_betting() -> void:
 		if b.disabled:
 			b.text = "East · wave 5"
 		if i == lane:
-			U.paint_button(b,U.RAISED,U.GOLD,U.GOLD)
+			U.paint_button(b,U.SURFACE,U.GOLD,U.GOLD)
 	y += 61
 	var undo := U.button(rack,Rect2(20,y,155,35),"Undo chip",func():ticket.pop_back();render();option_changed.emit(),false,14)
 	undo.disabled = ticket.is_empty()
@@ -583,6 +613,20 @@ func _touch_betting() -> void:
 		wheel.size = Vector2(318,height)
 		_touch_footer_y += height+6
 
+## The stake readout is a dark inlay framed in gold.
+func _style_stake(input: SpinBox) -> void:
+	var field := input.get_line_edit()
+	var inlay := U.style(Color(U.SHADOW,0.55),U.GOLD,2)
+	inlay.set_corner_radius_all(4)
+	for key in ["normal","focus","read_only"]:
+		field.add_theme_stylebox_override(key,inlay)
+	field.add_theme_font_override("font",U.PIXEL)
+	field.add_theme_color_override("font_color",U.GOLD)
+
+## Quick stakes are poker chips: white 1, red 5, black Max.
+func _stake_chip(b: Button, i: int) -> void:
+	U.chip(b,[Color("#e9e4d8"),U.CHIP_RED,Color("#1d1d1d")][i],Color("#2b5fa8") if i == 0 else U.INK)
+
 func _planning() -> void:
 	if touch_layout:
 		_touch_betting()
@@ -599,10 +643,12 @@ func _planning() -> void:
 	chip = int(stake_input.value)
 	stake_input.suffix = "gold"
 	U.place(stake_input,rack,Rect2(20,123,155,34))
+	_style_stake(stake_input)
 	stake_input.value_changed.connect(func(v:float): chip=int(v))
 	for i in 3:
 		var amount: int = [1,5,available][i]
 		var b := U.button(rack,Rect2(185+i*53,123,49,34),["1","5","Max"][i],func(): stake_input.value=model.brass-Roulette.total(ticket) if i == 2 else amount)
+		_stake_chip(b,i)
 		quick_buttons.append(b)
 	var preview := SpinView.new()
 	preview.model = model
@@ -620,7 +666,7 @@ func _planning() -> void:
 		if i == 1 and model.east_road.is_empty():
 			b.text = "East · wave 5"
 			b.disabled = true
-		if i==lane: U.paint_button(b,Color("#425546"),U.GOLD,U.INK)
+		if i==lane: U.paint_button(b,U.SURFACE,U.GOLD,U.GOLD)
 	available_label = U.text(rack,Rect2(20,583,210,30),"",15,U.GOLD)
 	var undo := U.button(rack,Rect2(232,581,106,32),"Undo chip",func(): ticket.pop_back();option_changed.emit();render(),false,14)
 	undo.disabled = ticket.is_empty()

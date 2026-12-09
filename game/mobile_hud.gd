@@ -14,6 +14,10 @@ const MIN_TOOLS := 128.0
 ## Give the hotbar the full width of the landscape battlefield.
 const LANDSCAPE_STRIP := 72.0
 const MAX_PINCH_ZOOM := 3.0
+## Stat plaques are brass on the top rail.
+const PLAQUE := Color("#d9b25e")
+const PLAQUE_INK := Color("#6b4a1a")
+const PLAQUE_RED := Color("#a3261b")
 
 var game
 var _casino := false
@@ -43,6 +47,8 @@ var _touches := {}
 var _pinch_span := 0.0
 var _pinching := false
 var _bar := HBoxContainer.new()
+var _top_rail := Panel.new()
+var _bottom_rail := Panel.new()
 var _metrics: Array[Label] = []
 var gate_button: Button
 var gate_feedback: Label
@@ -85,6 +91,11 @@ func configure(main) -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var background := U.box(self, Rect2(), U.BACK)
 	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	background.add_theme_stylebox_override("panel", U.felt())
+	for rail in [_top_rail, _bottom_rail]:
+		rail.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		rail.add_theme_stylebox_override("panel", U.plate(U.RAISED, U.SHADOW, false, 2, 4))
+		add_child(rail)
 	add_child(_bar)
 	_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_bar.add_theme_constant_override("separation", 3)
@@ -92,7 +103,7 @@ func configure(main) -> void:
 		var cell := Panel.new()
 		cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		cell.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		cell.add_theme_stylebox_override("panel", U.style(U.SURFACE, U.EDGE))
+		cell.add_theme_stylebox_override("panel", U.plate(PLAQUE, U.SHADOW, false, 4, 3))
 		_bar.add_child(cell)
 		var face: Control = cell
 		if title == "GATE":
@@ -100,24 +111,27 @@ func configure(main) -> void:
 			cell.custom_minimum_size.x = 114
 			gate_button = _button(cell, "", game._open_gate_report)
 			gate_button.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-			U.paint_button(gate_button, U.RAISED, U.GOLD, U.INK)
+			U.paint_button(gate_button, PLAQUE, U.EDGE, U.DARK)
 			gate_button.tooltip_text = "Open gate report"
 			face = gate_button
-		var caption := U.text(face, Rect2(), title, 11, U.SOFT)
+		var caption := U.text(face, Rect2(), title, 11, PLAQUE_INK)
 		caption.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
 		caption.offset_left = 7
 		caption.offset_top = 0
 		caption.offset_bottom = 14
-		var value := U.text(face, Rect2(), "", 18, U.GOLD if title == "GOLD" else U.INK, true)
+		var value := U.text(face, Rect2(), "", 18, U.DARK, true)
 		value.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		value.offset_left = 7
 		value.offset_right = -3
 		value.offset_top = 13
+		value.offset_bottom = -5
 		value.clip_text = true
 		_metrics.append(value)
 		if title == "GATE":
 			_gate_caption = caption
 			gate_feedback = U.text(face, Rect2(), "", 11, U.INK)
+			gate_feedback.add_theme_constant_override("outline_size", 4)
+			gate_feedback.add_theme_color_override("font_outline_color", U.SHADOW)
 			gate_feedback.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
 			gate_feedback.offset_left = 42
 			gate_feedback.offset_right = -3
@@ -129,7 +143,7 @@ func configure(main) -> void:
 			_gate_caption.anchor_right = 0
 			_gate_caption.offset_left = 4
 			_gate_caption.offset_right = 42
-			_gate_low = U.text(face, Rect2(), "LOW", 11, U.RED)
+			_gate_low = U.text(face, Rect2(), "LOW", 11, PLAQUE_RED)
 			_gate_low.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
 			_gate_low.offset_left = -33
 			_gate_low.offset_right = -3
@@ -168,6 +182,10 @@ func configure(main) -> void:
 	_grid(_build_grid)
 	for i in game.tower_buttons.size():
 		var build := _button(_build_grid, "", game._choose_tower.bind(i))
+		# Towers are dealt as cards; unaffordable ones show the red card back.
+		U.paint_button(build, U.CREAM, U.EDGE, U.DARK)
+		build.add_theme_stylebox_override("disabled", U.plate(Color("#8c1f1f"), U.SHADOW))
+		build.add_theme_color_override("font_disabled_color", Color("#f3c8b8"))
 		build.icon = game.tower_buttons[i].icon
 		build.add_theme_constant_override("icon_max_width", 30)
 		build.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -201,7 +219,7 @@ func configure(main) -> void:
 			game._open_gate_report())
 	add_child(_casino_modes)
 	_casino_modes.add_theme_constant_override("separation", 4)
-	_wide_roulette = _button(_casino_modes, "Roulette", _open_game.bind(false))
+	_wide_roulette = _button(_casino_modes, "Wheel", _open_game.bind(false))
 	_wide_slots = _button(_casino_modes, "Slots", _open_game.bind(true))
 	_wide_blackjack = _button(_casino_modes, "Blackjack", game._open_blackjack)
 	_folded_hand = _button(self, "Resume hand", game._open_blackjack)
@@ -216,16 +234,18 @@ func configure(main) -> void:
 	add_child(_nav)
 	_nav.add_theme_constant_override("separation", 4)
 	field_tab = _button(_nav, "Siege", show_siege)
-	casino_tab = _button(_nav, "Roulette", _open_game.bind(false))
+	casino_tab = _button(_nav, "Wheel", _open_game.bind(false))
+	casino_tab.accessibility_name = "Roulette"
 	slots_tab = _button(_nav, "Slots", _open_game.bind(true))
 	blackjack_tab = _button(_nav, "Blackjack", game._open_blackjack)
-	for button: Button in [casino_tab, slots_tab, blackjack_tab, _wide_roulette, _wide_slots, _wide_blackjack]:
+	for button: Button in [field_tab, casino_tab, slots_tab, blackjack_tab, _wide_roulette, _wide_slots, _wide_blackjack]:
 		button.add_theme_font_size_override("font_size",13)
 	blackjack_tab.size_flags_stretch_ratio = 1.35
 	_wide_blackjack.size_flags_stretch_ratio = 1.35
 	for tab in [field_tab, casino_tab, slots_tab, blackjack_tab, _wide_roulette, _wide_slots, _wide_blackjack]:
 		tab.toggle_mode = true
 	start_button = _button(_nav, "Start wave", _start, true)
+	start_button.add_theme_font_size_override("font_size", 13)
 	_pause = _button(_nav, "Ⅱ", game._open_pause)
 	_pause.tooltip_text = "Pause siege"
 	_pause.accessibility_name = "Pause siege"
@@ -254,8 +274,8 @@ func _label(parent: Control, font_size: int, color: Color, pixel := false) -> La
 
 func _map_button(caption: String, action: Callable) -> Button:
 	var button := U.button(_map_tools, Rect2(), caption, action, false, 14)
-	button.custom_minimum_size = Vector2(58, 38)
-	U.paint_button(button, Color(U.BACK, 0.85), U.EDGE, U.INK)
+	button.custom_minimum_size = Vector2(46, 46)
+	U.chip(button, Color("#1d1d1d"))
 	return button
 
 func _grid(grid: GridContainer) -> void:
@@ -316,6 +336,10 @@ func arrange(area: Rect2) -> void:
 		start_button.reparent(action_home, false)
 		_pause.reparent(action_home, false)
 	_nav.visible = not _landscape
+	_top_rail.visible = not _landscape
+	_bottom_rail.visible = not _landscape
+	_bounds(_top_rail, Rect2(0, 0, size.x, BAR_HEIGHT + 5))
+	_bounds(_bottom_rail, Rect2(0, size.y - NAV_HEIGHT - 9, size.x, NAV_HEIGHT + 9))
 	_bounds(_map_frame, field_area)
 	_bar.visible = not _landscape
 	_map_stats.visible = _landscape
@@ -410,7 +434,7 @@ func _update_mode_buttons() -> void:
 	for tab: Button in [field_tab, casino_tab, slots_tab, blackjack_tab, _wide_roulette, _wide_slots, _wide_blackjack]:
 		if not tab.has_meta("painted_active") or tab.get_meta("painted_active") != tab.button_pressed:
 			tab.set_meta("painted_active", tab.button_pressed)
-			U.paint_button(tab, U.SURFACE, U.GOLD if tab.button_pressed else U.EDGE, U.GOLD if tab.button_pressed else U.SOFT)
+			U.paint_button(tab, U.SURFACE if tab.button_pressed else U.RAISED, U.GOLD if tab.button_pressed else U.EDGE, U.GOLD if tab.button_pressed else U.INK)
 
 func _sync_casino_height() -> void:
 	var height := ceilf(game.wager_panel.touch_height() * game.wager_panel.scale.y)
@@ -471,7 +495,7 @@ func _refresh_gate() -> void:
 	_gate_low.visible = low
 	_metrics[1].offset_right = -35 if low else -3
 	_metrics[1].text = "%d/%d" % [m.hp, m.MAX_HP]
-	_metrics[1].add_theme_color_override("font_color", U.RED if low else U.INK)
+	_metrics[1].add_theme_color_override("font_color", PLAQUE_RED if low else U.DARK)
 	_refresh_map_stats()
 	gate_button.accessibility_name = "Gate report. %d of %d HP." % [m.hp, m.MAX_HP]
 	if gate_feedback.visible:
@@ -484,7 +508,7 @@ func _refresh_map_stats() -> void:
 	if gate_feedback.visible:
 		var tint: Color = gate_feedback.get_theme_color("font_color")
 		text += " [color=#%s]%s[/color]" % [tint.to_html(false), gate_feedback.text]
-	text += "   GOLD [color=#%s]%s[/color]   SCORE %d" % [U.GOLD.to_html(false), game.displayed_gold(), m.score]
+	text += "   GOLD [color=#%s]%s[/color]   SCORE %s" % [U.GOLD.to_html(false), game.displayed_gold(), U.compact_amount(m.score)]
 	_map_stats.text = text
 
 func refresh_gold() -> void:
@@ -516,7 +540,7 @@ func _refresh_start() -> void:
 	var combat_spin: bool = game.model.phase == "combat" and pending and casino_scroll.visible and not panel.show_slots and not panel.show_blackjack and not panel.reviewing_roulette
 	start_button.visible = game.model.phase == "planning" or combat_spin
 	start_button.disabled = game.model.spin_active
-	var narrow := size.x < 385 or _landscape
+	var narrow := size.x < 430 or _landscape
 	if combat_spin:
 		var amount: int = game.model.Roulette.total(panel.ticket)
 		start_button.text = "Spin\n%d gold" % amount if narrow else "Spin %d gold" % amount
@@ -552,7 +576,7 @@ func refresh() -> void:
 	_metrics[0].text = str(m.wave)
 	_refresh_gate()
 	_metrics[2].text = game.displayed_gold()
-	_metrics[3].text = str(m.score)
+	_metrics[3].text = U.compact_amount(m.score)
 	_refresh_map_stats()
 	for i in _builds.size():
 		var source: Button = game.tower_buttons[i]

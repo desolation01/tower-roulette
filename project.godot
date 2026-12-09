@@ -3,7 +3,7 @@ config_version=5
 
 [application]
 config/name="Roulette Citadel"
-config/version="1.4.2"
+config/version="1.4.5"
 config/quit_on_go_back=false
 config/description="An endless pixel tower defense game with roulette, slots, and gatehouse blackjack."
 run/main_scene="res://game/main.tscn"

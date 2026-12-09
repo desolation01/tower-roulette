@@ -292,7 +292,7 @@ func _payout_balance_anchor() -> Vector2:
 	return payout_popup.get_global_transform().affine_inverse() * target
 
 func displayed_gold() -> String:
-	return U.gold_amount(maxf(0,model.brass + model.gold_tenths/10.0 - payout_popup.gold_in_flight()))
+	return U.compact_amount(maxf(0,model.brass + model.gold_tenths/10.0 - payout_popup.gold_in_flight()))
 
 func _coins_banked(wave: int, waves: int) -> void:
 	brass_value.text = displayed_gold()
@@ -632,8 +632,8 @@ func _refresh() -> void:
 	bridge_button.visible = seals > 0 and not bridge and model.can_manage()
 	map_title.text = model.FRONTIERS[model.frontier].name
 	wave_value.text = str(model.wave)
-	score_value.text = str(model.score)
-	best_value.text = str(maxi(model.score, best_score))
+	score_value.text = U.compact_amount(model.score)
+	best_value.text = U.compact_amount(maxi(model.score, best_score))
 	sell_button.visible = selected >= 0 and field.preview_type < 0
 	targeting_label.visible = sell_button.visible
 	pad_details.visible = not sell_button.visible
